@@ -11,7 +11,7 @@ const PORT = Number(process.env.PORT) || 8080;
 const VERSION = process.env.APP_VERSION || 'dev';
 const STARTED = new Date().toISOString();
 
-http
+const server = http
   .createServer((req, res) => {
     if (req.url === '/healthz') {
       res.writeHead(200, { 'content-type': 'text/plain' });
@@ -26,3 +26,13 @@ http
     res.end(`${body}\n`);
   })
   .listen(PORT, () => console.log(`test-deploy ${VERSION} listening on :${PORT}`));
+
+// Node as PID 1 in a container ignores SIGTERM unless it handles it: without
+// this, every stop waits for podman's 10 s timeout and ends in SIGKILL (137).
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    console.log(`${sig}: shutting down`);
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  });
+}
