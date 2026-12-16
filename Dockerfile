@@ -1,0 +1,9 @@
+FROM node:24-alpine
+ARG APP_VERSION=dev
+ARG CRASH=0
+ENV APP_VERSION=$APP_VERSION CRASH=$CRASH PORT=8080
+WORKDIR /app
+COPY server.js .
+USER node
+EXPOSE 8080
+CMD ["node", "server.js"]

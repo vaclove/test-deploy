@@ -1,0 +1,80 @@
+name: build and deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: What to test
+        type: choice
+        default: deploy-tag
+        options:
+          - deploy-tag      # build sha-<commit> and deploy that tag
+          - restart         # restart the current tag (no tag input)
+          - no-wait         # deploy the tag, do not wait for the result
+          - crash           # build a tag whose container exits on start (step must fail)
+          - bad-token       # invalid token (step must fail with 401)
+          - other-container # valid token, wrong container id (step must fail with 401)
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  SCENARIO: ${{ inputs.scenario || 'deploy-tag' }}
+
+jobs:
+  build:
+    if: (inputs.scenario || 'deploy-tag') != 'restart' && (inputs.scenario || 'deploy-tag') != 'bad-token' && (inputs.scenario || 'deploy-tag') != 'other-container'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: tag
+        run: |
+          if [ "$SCENARIO" = crash ]; then echo "tag=crash-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"; else echo "tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"; fi
+      - name: Build and push
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          crash=0; [ "$SCENARIO" = crash ] && crash=1
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --build-arg "APP_VERSION=$TAG" --build-arg "CRASH=$crash" \
+            -t "$IMAGE:$TAG" .
+          docker push "$IMAGE:$TAG"
+          if [ "$crash" = 0 ]; then docker tag "$IMAGE:$TAG" "$IMAGE:latest"; docker push "$IMAGE:latest"; fi
+
+  deploy:
+    needs: build
+    if: always() && (needs.build.result == 'success' || needs.build.result == 'skipped') && vars.KONTROLKA_CONTAINER_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Deploy to Kontrolka
+        id: deploy
+        uses: fortionnet/kontrolka-actions/container-deploy@v1
+        with:
+          token: ${{ inputs.scenario == 'bad-token' && 'knt_dt_invalidinvalidinvalidinvalidinvalidinv' || secrets.KONTROLKA_DEPLOY_TOKEN }}
+          container: ${{ inputs.scenario == 'other-container' && vars.KONTROLKA_OTHER_CONTAINER_ID || vars.KONTROLKA_CONTAINER_ID }}
+          tag: ${{ needs.build.outputs.tag }}
+          wait: ${{ inputs.scenario != 'no-wait' }}
+          url: ${{ vars.KONTROLKA_URL || 'https://kontrolka.app' }}
+      - name: Outputs
+        env:
+          PHASE: ${{ steps.deploy.outputs.phase }}
+          OUT_TAG: ${{ steps.deploy.outputs.tag }}
+          DIGEST: ${{ steps.deploy.outputs.image-digest }}
+          REQUESTED_AT: ${{ steps.deploy.outputs.requested-at }}
+        run: printf 'phase=%s\ntag=%s\nimage-digest=%s\nrequested-at=%s\n' "$PHASE" "$OUT_TAG" "$DIGEST" "$REQUESTED_AT"
